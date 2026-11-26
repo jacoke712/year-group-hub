@@ -144,6 +144,20 @@ async function ensureSeed() {
   seeded = true;
 }
 
+// ---------- call signals: small private messages for setting up a call, kept 2 minutes ----------
+const SIGNAL_TTL = 2 * 60 * 1000;
+async function takeSignals(uid: string) {
+  const s = store(), f = fast(), pre = `sig/${uid}/`;
+  let rows: { key: string; value: string }[];
+  if (f.listValues) rows = await f.listValues(pre);
+  else {
+    const { blobs } = await s.list({ prefix: pre });
+    rows = (await inBatches(blobs, 25, async b => ({ key: b.key, value: (await s.get(b.key)) as string | null }))).filter(x => x.value) as { key: string; value: string }[];
+  }
+  await inBatches(rows, 25, x => s.delete(x.key));
+  const now = Date.now();
+  return rows.map(x => ({ key: x.key, ...(JSON.parse(x.value) as { from: string; data: unknown; t: number }) })).filter(x => now - x.t < SIGNAL_TTL);
+}
 async function prune(now: number) {
   const s = store(), f = fast();
   if (f.deleteBefore) {
@@ -160,6 +174,7 @@ async function prune(now: number) {
     await drop("evt/", EVENT_TTL, r => Number(r.slice(0, 13)));
   }
   await drop("pres/", PRESENCE_TTL * 2, r => Number(r.split("~")[1]));
+  await drop("sig/", SIGNAL_TTL, r => Number(r.slice(r.indexOf("/") + 1, r.indexOf("/") + 14)));
 }
 
 // ---------- class code login ----------
@@ -260,8 +275,9 @@ async function rpc(req: Request) {
       const events = f.getMany
         ? await (async () => { const m = await f.getMany!(evKeys); return evKeys.filter(k => m.has(k)).map(k => ({ key: k, ...(JSON.parse(m.get(k)!) as object) })); })()
         : await inBatches(evKeys, 25, async k => ({ key: k, ...(await s.get(k, { type: "json" }) as object || {}) }));
+      const signals = uid !== "-" && !b.leave ? await takeSignals(uid) : [];
       if (Math.random() < 0.05) await prune(now);
-      return json({ now, changes, peers, events });
+      return json({ now, changes, peers, events, signals });
     }
     case "emit": {
       const peer = typeof b.peer === "string" && SEG.test(b.peer) ? b.peer : null;
@@ -269,6 +285,18 @@ async function rpc(req: Request) {
       const data = JSON.stringify(b.data ?? null); if (data.length > 2000) return fail(400, "invalid_argument", "Event too big.");
       await s.setJSON(`evt/${pad(Date.now())}~${rand()}`, { topic: b.topic, data: b.data ?? null, peer, t: Date.now() });
       return json({ ok: true });
+    }
+    case "signal": {
+      const to = typeof b.to === "string" && SEG.test(b.to) ? b.to : null, from = typeof b.from === "string" && SEG.test(b.from) ? b.from : null;
+      if (!to || !from || to === from || !b.data || typeof b.data !== "object") return fail(400, "invalid_argument", "Bad call message.");
+      const data = JSON.stringify(b.data); if (data.length > 20000) return fail(400, "invalid_argument", "Call message too big.");
+      await s.setJSON(`sig/${to}/${pad(Date.now())}~${rand()}`, { from, data: b.data, t: Date.now() });
+      return json({ ok: true });
+    }
+    case "inbox": {
+      const uid = typeof b.uid === "string" && SEG.test(b.uid) ? b.uid : null;
+      if (!uid) return fail(400, "invalid_argument", "Bad inbox.");
+      return json({ signals: await takeSignals(uid) });
     }
     case "deleteAsset": {
       if (typeof b.id !== "string" || !/^[0-9a-f]{32}$/.test(b.id)) return fail(400, "invalid_argument", "Bad picture id.");

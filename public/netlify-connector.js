@@ -187,6 +187,7 @@
         var change = { peers: peerList, joined: peerList.filter(function (p) { return !had.has(p.peer); }), left: before.filter(function (p) { return !has.has(p.peer); }), updated: [] };
         peerLs.forEach(function (fn) { try { fn(change); } catch (e) { console.error(e); } });
       }
+      gotSignals(r.signals);
       (r.events || []).forEach(function (ev) {
         if (seenEv.has(ev.key)) return; seenEv.add(ev.key);
         var msg = { topic: ev.topic, data: ev.data, peer: ev.peer, by: null, isMe: ev.peer === peerId, sameTab: ev.peer === peerId, kind: "viewer", guest: false };
@@ -201,6 +202,27 @@
   document.addEventListener("visibilitychange", function () { if (!document.hidden) kick(); });
   window.addEventListener("pagehide", function () { if (leaving) return; leaving = true;
     try { navigator.sendBeacon && navigator.sendBeacon("/api/rpc", new Blob([JSON.stringify({ op: "sync", since: Date.now(), cols: [], peer: peerId, leave: true })], { type: "application/json" })); } catch (e) {} });
+
+  /* ---------- call signals (only on the real site) ---------- */
+  var sigLs = new Set(), seenSig = new Set(), fastN = 0, fastT = null;
+  function gotSignals(list) {
+    (list || []).forEach(function (m) { if (seenSig.has(m.key)) return; seenSig.add(m.key);
+      sigLs.forEach(function (fn) { try { fn({ from: m.from, data: m.data, t: m.t }); } catch (e) { console.error(e); } }); });
+  }
+  async function pollInbox() {
+    if (!myUid) return;
+    try { var r = await rpc("inbox", { uid: myUid }); gotSignals(r.signals); } catch (e) {}
+  }
+  window.ygSignal = {
+    me: function () { return myUid; },
+    send: function (to, data) { return rpc("signal", { to: to, from: myUid, data: data }); },
+    beacon: function (to, data) { try { navigator.sendBeacon && navigator.sendBeacon("/api/rpc", new Blob([JSON.stringify({ op: "signal", to: to, from: myUid, data: data })], { type: "application/json" })); } catch (e) {} },
+    on: function (fn) { sigLs.add(fn); return function () { sigLs.delete(fn); }; },
+    fast: function (on) {
+      fastN = Math.max(0, fastN + (on ? 1 : -1));
+      if (fastN && !fastT) { var loop = function () { pollInbox().then(function () { fastT = fastN ? setTimeout(loop, 1000) : null; }); }; fastT = setTimeout(loop, 300); }
+    }
+  };
 
   var room = {
     emit: async function (topic, data) { await rpc("emit", { peer: peerId, topic: topic, data: data }); },

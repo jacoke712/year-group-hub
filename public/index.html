@@ -144,6 +144,20 @@ main{padding-block:24px 32px}
 .dm-req{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px solid var(--gold);background:var(--gold-soft);border-radius:12px}
 .dm-req .tx{flex:1;min-width:160px;font-weight:800;overflow-wrap:anywhere}
 .dm-req .tx small{display:block;font-weight:500;color:var(--muted)}
+.call-ov{position:fixed;inset:0;z-index:200;background:#0b1020;color:#fff;display:flex;flex-direction:column;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom))}
+.call-stage{position:relative;flex:1;min-height:0;display:grid;place-items:center;border-radius:18px;overflow:hidden;background:radial-gradient(circle at 50% 35%,#1d2a4d,#0b1020 70%)}
+.call-remote{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
+.call-local{position:absolute;right:12px;bottom:12px;width:min(30%,170px);aspect-ratio:3/4;object-fit:cover;border-radius:12px;border:2px solid rgba(255,255,255,.7);background:#222;transform:scaleX(-1);box-shadow:0 6px 20px rgba(0,0,0,.4)}
+.call-who{position:relative;text-align:center;display:flex;flex-direction:column;align-items:center;gap:8px;padding:16px}
+.call-who h2{margin:6px 0 0;font-size:28px;color:#fff}
+.call-status{margin:0;color:#c9d3ea;font-size:16px}
+.call-dot{width:110px!important;height:110px!important;font-size:40px!important;box-shadow:0 0 0 10px rgba(255,255,255,.06),0 0 0 22px rgba(255,255,255,.03)}
+.call-bar{display:flex;justify-content:center;gap:12px;flex-wrap:wrap;padding-top:16px}
+.call-btn{min-height:52px;min-width:110px;border-radius:99px!important;font-size:16px!important;font-weight:700;background:rgba(255,255,255,.14)!important;color:#fff!important;border:0!important}
+.call-btn[aria-pressed="true"]{background:#fff!important;color:#0b1020!important}
+.call-btn.good{background:#1d8a52!important}.call-btn.bad{background:#c23b3b!important}
+.call-btn:focus-visible{outline:3px solid #e2a93b;outline-offset:2px}
+body.in-call{overflow:hidden}
 .dm-bar{display:flex;align-items:center;gap:10px;padding-bottom:12px;border-bottom:1px solid var(--line);margin-bottom:8px;flex-wrap:wrap}
 .dm-bar .tx{flex:1;min-width:150px}
 .dm-bar .tx b{display:block;overflow-wrap:anywhere}
@@ -1717,7 +1731,7 @@ function renderChatHead(){
   bar.hidden=false;bar.append(dotFor(profiles[o]));const tx=el("div","tx");
   if(t.status==="accepted"){
     tx.append(el("b",null,"Private chat with "+n),el("small",null,"Started "+new Date(t.acceptedAt||t.created).toLocaleDateString("en-GB",{day:"numeric",month:"short"})+((profiles[myId]||{}).pinHash?"":" · Tip: set a PIN so no one else can read your chats")));
-    bar.append(tx,mk("Leave chat","small danger",()=>confirmLeave(t)));setComposer(true,"Message "+n+"…");
+    bar.append(tx);if(canCall())bar.append(mk("📞 Call","small",()=>startCall(o,false)),mk("🎥 Video","small",()=>startCall(o,true)));bar.append(mk("Leave chat","small danger",()=>confirmLeave(t)));setComposer(true,"Message "+n+"…");
   }else if(t.status==="pending"){
     tx.append(el("b",null,"Request sent"),el("small",null,"You can chat once "+n+" accepts."));bar.append(tx,mk("Cancel request","small",()=>cancelReq(t)));setComposer(false,"Waiting for "+n+" to accept");
   }else{
@@ -2997,6 +3011,124 @@ async function connect(){
   }
   renderAccount();
 }
+/* ---------- Voice and video calls (only on the real site, where the browser allows the camera and microphone) ---------- */
+const SIG=window.ygSignal||null;
+const ICE=[{urls:["stun:stun.cloudflare.com:3478","stun:stun.l.google.com:19302"]}];
+const RING_MS=60000;
+let call=null,ringCtx=null,ringT=null;
+function canCall(){return !!(SIG&&window.RTCPeerConnection&&navigator.mediaDevices&&navigator.mediaDevices.getUserMedia&&loggedIn&&myId)}
+function callFriend(o){return myThreads().some(t=>t.kind!=="group"&&t.status==="accepted"&&otherOf(t)===o)}
+function callId(){const a=new Uint8Array(9);crypto.getRandomValues(a);return Array.from(a,b=>(b%36).toString(36)).join("")}
+function tone(kind){stopTone();try{ringCtx=ringCtx||new (window.AudioContext||window.webkitAudioContext)();if(ringCtx.state==="suspended")ringCtx.resume()}catch(e){return}
+  const beep=()=>{if(!ringCtx)return;const t=ringCtx.currentTime,pat=kind==="in"?[[0,.35],[.5,.35]]:[[0,.9]];
+    pat.forEach(([s,d])=>{const o=ringCtx.createOscillator(),g=ringCtx.createGain();o.frequency.value=kind==="in"?660:425;g.gain.setValueAtTime(0,t+s);g.gain.linearRampToValueAtTime(.15,t+s+.03);g.gain.setValueAtTime(.15,t+s+d-.05);g.gain.linearRampToValueAtTime(0,t+s+d);o.connect(g).connect(ringCtx.destination);o.start(t+s);o.stop(t+s+d+.02)})};
+  beep();ringT=setInterval(beep,kind==="in"?2000:3000)}
+function stopTone(){clearInterval(ringT);ringT=null}
+function gathered(pc){return new Promise(r=>{if(pc.iceGatheringState==="complete")return r();const t=setTimeout(r,4000);pc.addEventListener("icegatheringstatechange",()=>{if(pc.iceGatheringState==="complete"){clearTimeout(t);r()}})})}
+function setFast(on){if(!call||call.fast===on)return;call.fast=on;SIG.fast(on)}
+function send(data){if(call)SIG.send(call.peer,Object.assign({id:call.id},data)).catch(()=>{})}
+async function getMedia(video){
+  try{return await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true},video:video?{facingMode:"user",width:{ideal:640},height:{ideal:480}}:false})}
+  catch(e){toast(video?"Couldn't use your camera or microphone. Check your browser allowed them.":"Couldn't use your microphone. Check your browser allowed it.");return null}
+}
+function newPc(){
+  const pc=new RTCPeerConnection({iceServers:ICE});
+  pc.ontrack=ev=>{if(!call||call.pc!==pc)return;call.remote=ev.streams[0]||new MediaStream([ev.track]);drawCall()};
+  pc.onconnectionstatechange=()=>{if(!call||call.pc!==pc)return;const s=pc.connectionState;
+    if(s==="connected"){clearTimeout(call.dropT);if(call.state!=="live"){call.state="live";call.started=Date.now();stopTone();setFast(false);clearTimeout(call.ringTO);drawCall()}}
+    else if(s==="failed")endCall("Couldn't connect the call. The wifi might be blocking calls, so try mobile data or a home wifi.",true);
+    else if(s==="disconnected"){clearTimeout(call.dropT);call.dropT=setTimeout(()=>{if(call&&call.pc===pc&&pc.connectionState!=="connected")endCall("The call dropped.",true)},8000)}};
+  return pc;
+}
+async function startCall(o,video){
+  if(!canCall())return;if(call){toast("You're already in a call.");return}
+  call={id:callId(),peer:o,video,role:"out",state:"starting",muted:false,camOff:false};drawCall();
+  const me=call,local=await getMedia(video);if(call!==me)return;if(!local){endCall(null,false);return}
+  call.local=local;const pc=call.pc=newPc();local.getTracks().forEach(t=>pc.addTrack(t,local));drawCall();
+  try{await pc.setLocalDescription(await pc.createOffer());await gathered(pc)}catch(e){endCall("Couldn't start the call.",false);return}
+  if(call!==me)return;
+  call.state="ringing";drawCall();tone("out");setFast(true);
+  send({t:"ring",video,sdp:pc.localDescription.sdp});
+  call.ringTO=setTimeout(()=>{if(call===me&&call.state==="ringing"){send({t:"cancel"});endCall(nickOf(o)+" didn't answer. They need to have the site open to get your call.",false)}},RING_MS);
+}
+async function acceptCall(){
+  if(!call||call.role!=="in"||call.state!=="incoming")return;
+  const me=call;call.state="joining";stopTone();clearTimeout(call.ringTO);drawCall();
+  const local=await getMedia(call.video);if(call!==me)return;if(!local){send({t:"decline"});endCall(null,false);return}
+  call.local=local;const pc=call.pc=newPc();
+  try{await pc.setRemoteDescription({type:"offer",sdp:call.offer});local.getTracks().forEach(t=>pc.addTrack(t,local));
+    await pc.setLocalDescription(await pc.createAnswer());await gathered(pc)}catch(e){send({t:"hangup"});endCall("Couldn't join the call.",false);return}
+  if(call!==me)return;
+  call.state="connecting";drawCall();setFast(true);send({t:"answer",sdp:pc.localDescription.sdp});
+  call.ringTO=setTimeout(()=>{if(call===me&&call.state!=="live"){send({t:"hangup"});endCall("Couldn't connect the call. The wifi might be blocking calls.",false)}},25000);
+}
+function declineCall(){if(!call)return;send({t:"decline"});endCall(null,false)}
+function hangUp(){if(!call)return;send({t:call.state==="ringing"?"cancel":"hangup"});endCall(call.state==="live"?"Call ended · "+callTime():null,false)}
+function callTime(){if(!call||!call.started)return"0:00";const s=Math.floor((Date.now()-call.started)/1000);return Math.floor(s/60)+":"+String(s%60).padStart(2,"0")}
+function endCall(msg,tellPeer){
+  if(!call)return;const c=call;call=null;
+  if(tellPeer)SIG.send(c.peer,{id:c.id,t:"hangup"}).catch(()=>{});
+  stopTone();clearTimeout(c.ringTO);clearTimeout(c.dropT);clearInterval(c.tick);if(c.fast)SIG.fast(false);
+  try{c.pc&&c.pc.close()}catch(e){}(c.local?c.local.getTracks():[]).forEach(t=>t.stop());
+  const ov=$("callOv");if(ov){ov.hidden=true;ov.replaceChildren()}document.body.classList.remove("in-call");
+  if(msg)toast(msg);
+}
+function onSignal(m){
+  const d=m.data||{};if(!d.id||!d.t)return;
+  if(d.t==="ring"){
+    if(Date.now()-(m.t||0)>RING_MS||!loggedIn||!myId)return;
+    if(!callFriend(m.from)||!canCall())return;
+    if(call){if(call.id!==d.id)SIG.send(m.from,{id:d.id,t:"busy"}).catch(()=>{});return}
+    call={id:d.id,peer:m.from,video:!!d.video,role:"in",state:"incoming",offer:String(d.sdp||""),muted:false,camOff:false};
+    drawCall();tone("in");const me=call;
+    call.ringTO=setTimeout(()=>{if(call===me&&call.state==="incoming")endCall("Missed call from "+nickOf(m.from),false)},RING_MS);
+    return;
+  }
+  if(!call||call.id!==d.id||call.peer!==m.from)return;
+  if(d.t==="answer"&&call.role==="out"&&call.state==="ringing"){call.state="connecting";stopTone();drawCall();
+    call.pc.setRemoteDescription({type:"answer",sdp:String(d.sdp||"")}).catch(()=>endCall("Couldn't connect the call.",true))}
+  else if(d.t==="decline")endCall(nickOf(call.peer)+" can't talk right now.",false);
+  else if(d.t==="busy")endCall(nickOf(call.peer)+" is already in a call.",false);
+  else if(d.t==="cancel")endCall(call.state==="incoming"?"Missed call from "+nickOf(call.peer):null,false);
+  else if(d.t==="hangup")endCall(call.state==="live"?nickOf(call.peer)+" hung up · "+callTime():nickOf(call.peer)+" ended the call.",false);
+}
+function drawCall(){
+  let ov=$("callOv");
+  if(!ov){ov=el("div","call-ov");ov.id="callOv";ov.setAttribute("role","dialog");ov.setAttribute("aria-modal","true");document.body.append(ov)}
+  if(!call){ov.hidden=true;return}
+  ov.hidden=false;document.body.classList.add("in-call");ov.setAttribute("aria-label","Call with "+nickOf(call.peer));
+  const c=call,n=nickOf(c.peer),showVid=c.video&&c.remote&&c.remote.getVideoTracks().length;
+  let stage=ov.querySelector(".call-stage");
+  if(!stage){ov.replaceChildren();stage=el("div","call-stage");
+    const rv=el("video","call-remote");rv.autoplay=true;rv.playsInline=true;
+    const ra=el("audio");ra.autoplay=true;ra.className="call-audio";
+    const lv=el("video","call-local");lv.autoplay=true;lv.playsInline=true;lv.muted=true;
+    const who=el("div","call-who"),bar=el("div","call-bar");
+    stage.append(rv,ra,who,lv);ov.append(stage,bar)}
+  const rv=stage.querySelector(".call-remote"),ra=stage.querySelector(".call-audio"),lv=stage.querySelector(".call-local"),who=stage.querySelector(".call-who"),bar=ov.querySelector(".call-bar");
+  if(c.remote){if(rv.srcObject!==c.remote)rv.srcObject=c.remote;if(ra.srcObject!==c.remote)ra.srcObject=c.remote;ra.play&&ra.play().catch(()=>{})}
+  rv.hidden=!showVid;ra.muted=!!showVid;
+  if(c.local&&c.video){if(lv.srcObject!==c.local)lv.srcObject=c.local;lv.hidden=c.camOff}else lv.hidden=true;
+  who.hidden=!!(showVid&&c.state==="live");who.replaceChildren();
+  const big=dotFor(profiles[c.peer]);big.classList.add("call-dot");
+  const status={starting:"Getting your "+(c.video?"camera":"microphone")+" ready…",ringing:"Ringing…",incoming:(c.video?"Video call":"Voice call")+" from "+n,joining:"Joining…",connecting:"Connecting…",live:c.video?"Video call":"Voice call"}[c.state]||"";
+  const st=el("p","call-status",status);if(c.state==="live")st.id="callTimer";
+  who.append(big,el("h2",null,n),st);
+  bar.replaceChildren();
+  const btn=(label,cls,fn,pressed)=>{const b=mk(label,"call-btn "+cls,fn);if(pressed!=null)b.setAttribute("aria-pressed",String(pressed));return b};
+  if(c.state==="incoming"){bar.append(btn("Decline","bad",declineCall),btn(c.video?"Answer with video":"Answer","good",acceptCall))}
+  else{
+    if(c.local){bar.append(btn(c.muted?"Unmute":"Mute","",()=>{c.muted=!c.muted;c.local.getAudioTracks().forEach(t=>t.enabled=!c.muted);drawCall()},c.muted));
+      if(c.video)bar.append(btn(c.camOff?"Camera on":"Camera off","",()=>{c.camOff=!c.camOff;c.local.getVideoTracks().forEach(t=>t.enabled=!c.camOff);drawCall()},c.camOff))}
+    bar.append(btn(c.state==="live"?"Hang up":"Cancel","bad",hangUp));
+  }
+  clearInterval(c.tick);
+  if(c.state==="live"){const tick=()=>{const t=$("callTimer");if(t&&call===c)t.textContent=(c.video?"Video call":"Voice call")+" · "+callTime()};tick();c.tick=setInterval(tick,1000)}
+  const first=bar.querySelector("button:last-child");if(first&&!ov.contains(document.activeElement))first.focus();
+}
+if(SIG){SIG.on(onSignal);
+  window.addEventListener("pagehide",()=>{if(call&&call.state!=="incoming")SIG.beacon(call.peer,{id:call.id,t:call.state==="ringing"?"cancel":"hangup"})});
+  document.addEventListener("keydown",e=>{if(e.key==="Escape"&&call&&call.state==="incoming")declineCall()})}
 connect();
 })();
 </script>
